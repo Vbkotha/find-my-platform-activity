@@ -24,14 +24,15 @@ on different platform instances, pass --url once per --email.
 
 How "last time I was on the workspace" is worked out
 ----------------------------------------------------
-The public API that cloudos-cli uses has no "last visited" field per workspace.
-This script therefore takes the most recent of:
-  * any last-access style field found on your membership record
-    (lastAccess, lastLogin, lastVisitedAt, ... if the platform returns one),
-  * your most recent job in that workspace       (GET /api/v2/jobs?user.id=me),
-  * your most recent interactive session there   (GET /api/v3/interactive-sessions?onlyOwnerSessions=true).
-The CSV shows each source in its own column, so you can see where the date came from.
-Browsing a workspace without running anything leaves no trace in these sources.
+/api/v1/teams returns, for every workspace you belong to, your membership
+record with `lastAccessAt`: the platform's own record of when you last used
+that workspace. The script reports that value as `last_active`.
+
+The script deliberately makes NO calls scoped to a workspace (anything with
+?teamId=...). The platform treats such a call as you accessing the workspace
+and resets lastAccessAt to the current time, which would wipe out the very
+date this script is meant to report. It only calls /api/v1/users/me and the
+workspace list, and running it twice gives the same result.
 """
 
 import argparse
@@ -81,7 +82,7 @@ def debug(msg):
 
 def make_session(apikey):
     s = requests.Session()
-    retry = Retry(total=5, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504],
+    retry = Retry(total=6, backoff_factor=2, status_forcelist=[429, 500, 502, 503, 504],
                   allowed_methods=["GET"])
     s.mount("https://", HTTPAdapter(max_retries=retry))
     s.mount("http://", HTTPAdapter(max_retries=retry))
@@ -90,7 +91,11 @@ def make_session(apikey):
 
 
 def get_json(session, url, params=None, verify=True):
-    r = session.get(url, params=params, verify=verify, timeout=60)
+    try:
+        r = session.get(url, params=params, verify=verify, timeout=60)
+    except requests.exceptions.RequestException as e:
+        log(f"    warning: request failed ({e.__class__.__name__}): {url}")
+        return None, None
     debug(f"GET {r.url} -> {r.status_code}")
     if r.status_code >= 400:
         return None, r.status_code
@@ -141,20 +146,28 @@ def extract_list(payload, preferred_keys):
 
 
 def normalise_workspace(item):
-    """Turn a team / membership record into a flat workspace dict."""
-    team = item.get("team") if isinstance(item.get("team"), dict) else item
+    """Turn a team / membership record into a flat workspace dict.
+
+    /api/v1/teams returns {"membership": {..., "lastAccessAt": ...}, "team": {...}}.
+    """
+    membership = item.get("membership") if isinstance(item.get("membership"), dict) else item
+    team = item.get("team") or membership.get("team")
+    if not isinstance(team, dict):
+        team = item
     org = (team.get("organisation") or team.get("organization")
            or item.get("organisation") or item.get("organization") or {})
     if not isinstance(org, dict):
         org = {"_id": org}
-    last_access = latest(*[parse_ts(item.get(k)) for k in LAST_ACCESS_KEYS],
-                         *[parse_ts(team.get(k)) for k in LAST_ACCESS_KEYS])
+    last_access = latest(*[parse_ts(src.get(k)) for src in (membership, item)
+                           for k in LAST_ACCESS_KEYS])
     return {
         "workspace_id": oid(team),
         "workspace_name": team.get("name") or team.get("label") or "",
         "organisation_id": oid(org) or "",
         "organisation_name": org.get("name") or org.get("label") or "",
-        "role": item.get("role") or item.get("roles") or team.get("role") or "",
+        "role": membership.get("role") or item.get("role") or item.get("roles") or "",
+        "membership_status": membership.get("status") or "",
+        "workspace_status": team.get("status") or ("deactivated" if team.get("deactivated") else ""),
         "membership_last_access": last_access,
     }
 
@@ -209,36 +222,6 @@ def get_org_names(session, base, org_ids, verify):
     return names
 
 
-def last_job(session, base, team_id, user_id, verify):
-    params = {"teamId": team_id, "user.id": user_id, "archived.status": "false",
-              "page": 1, "limit": 10}
-    best = None
-    for archived in ("false", "true"):
-        params["archived.status"] = archived
-        payload, _ = get_json(session, f"{base}/api/v2/jobs", params=params, verify=verify)
-        for job in extract_list(payload, ["jobs"]):
-            owner = oid(job.get("user"))
-            if owner and user_id and owner != user_id:
-                continue
-            best = latest(best, parse_ts(job.get("updatedAt")), parse_ts(job.get("createdAt")),
-                          parse_ts(job.get("endTime")), parse_ts(job.get("startTime")))
-    return best
-
-
-def last_session(session, base, team_id, verify):
-    params = {"teamId": team_id, "page": 1, "limit": 100, "onlyOwnerSessions": "true"}
-    best = None
-    for archived in ("false", "true"):
-        params["archived.status"] = archived
-        payload, _ = get_json(session, f"{base}/api/v3/interactive-sessions",
-                              params=params, verify=verify)
-        for s in extract_list(payload, ["sessions"]):
-            best = latest(best, *[parse_ts(s.get(k)) for k in
-                                  ("updatedAt", "createdAt", "lastStartedAt", "startedAt",
-                                   "stoppedAt", "lastSavedAt")])
-    return best
-
-
 # --------------------------------------------------------------------------- #
 def fmt(dt):
     return dt.strftime("%Y-%m-%d %H:%M UTC") if dt else ""
@@ -256,18 +239,15 @@ def report_account(email, apikey, base, verify, endpoint_override):
     log(f"\nAuthenticated as {me_email or email} on {base} (user id {user_id})")
 
     workspaces = get_workspaces(session, base, me, verify, endpoint_override)
-    log(f"Found {len(workspaces)} workspace(s). Checking activity in each...")
+    log(f"Found {len(workspaces)} workspace(s).")
 
     missing = {w["organisation_id"] for w in workspaces
                if w["organisation_id"] and not w["organisation_name"]}
     org_names = get_org_names(session, base, missing, verify) if missing else {}
 
     rows = []
-    for i, w in enumerate(workspaces, 1):
-        log(f"  [{i}/{len(workspaces)}] {w['workspace_name'] or w['workspace_id']}")
-        job_dt = last_job(session, base, w["workspace_id"], user_id, verify)
-        sess_dt = last_session(session, base, w["workspace_id"], verify)
-        overall = latest(w["membership_last_access"], job_dt, sess_dt)
+    for w in workspaces:
+        overall = w["membership_last_access"]
         role = w["role"]
         rows.append({
             "account": me_email or email.lower(),
@@ -278,11 +258,10 @@ def report_account(email, apikey, base, verify, endpoint_override):
             "workspace": w["workspace_name"],
             "workspace_id": w["workspace_id"],
             "role": ", ".join(role) if isinstance(role, list) else role,
+            "membership_status": w["membership_status"],
+            "workspace_status": w["workspace_status"],
             "last_active": fmt(overall),
             "days_since_active": (datetime.now(timezone.utc) - overall).days if overall else "",
-            "last_membership_access": fmt(w["membership_last_access"]),
-            "last_job": fmt(job_dt),
-            "last_interactive_session": fmt(sess_dt),
         })
     return rows
 

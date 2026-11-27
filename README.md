@@ -33,13 +33,9 @@ The script stops if a token belongs to a different email from the `--email` it's
 
 ## How "last active" is worked out
 
-The API has no per-workspace "last visited" date, so the script takes the most recent of:
+`GET /api/v1/teams` returns your membership record for every workspace you belong to, including `lastAccessAt`: the platform's own record of when you last used that workspace. The script reports it as `last_active`, with `days_since_active` next to it.
 
-1. a last-access field on your membership record, if the platform returns one
-2. your latest job in the workspace (`/api/v2/jobs`, filtered to your user)
-3. your latest interactive session there (`/api/v3/interactive-sessions`, your sessions only)
-
-The CSV has one column per source. Browsing a workspace without running anything leaves no trace, so "no activity found" means "check manually", not "unused".
+**The script makes no calls scoped to a workspace** (anything with `?teamId=...`). The platform counts those as you accessing the workspace and resets `lastAccessAt` to the current time, which would erase the date this script reports. It only calls `/api/v1/users/me` and `/api/v1/teams`, so you can run it as often as you like without changing the results. Don't add job or session lookups per workspace for the same reason.
 
 ## Finding the workspace-list route
 
